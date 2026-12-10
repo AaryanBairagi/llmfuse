@@ -85,3 +85,9 @@ class DeadlineExceededError(LLMFuseError):
         super().__init__(f"Deadline of {timeout:.2f}s exceeded. Before that : {tried or 'no provider finished'}")
         self.timeout = timeout 
         self.errors = dict(errors)
+
+
+class InvalidResponseError(ProviderError):
+    """The provider answered, but not in the shape we asked for (e.g. broken JSON). Retried."""
+    def __init__(self, message: str, *, provider: str | None = None) -> None:
+        super().__init__(message, provider = provider, retryable = True)

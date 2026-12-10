@@ -1,6 +1,6 @@
 [project]
 name = "llmfuse"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reliability for LLM calls: retries with backoff, circuit breakers, rate limiting and multi-provider failover."
 readme = "README.md"
 license = "MIT"

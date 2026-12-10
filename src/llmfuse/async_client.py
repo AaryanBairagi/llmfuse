@@ -2,7 +2,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
-from typing import Literal
+from typing import Any, Literal
 
 from llmfuse._guards import build_guards
 from llmfuse.breaker import CircuitState
@@ -10,13 +10,16 @@ from llmfuse.errors import (
     AllProvidersFailedError,
     CircuitOpenError,
     DeadlineExceededError,
+    InvalidResponseError,
     LLMFuseError,
     ThrottledError,
 )
+from llmfuse.parsing import extract_json
 from llmfuse.provider import AsyncProvider, Response
 from llmfuse.retry import RetryPolicy, async_retry_call
 
 Routing = Literal["in_order", "least_busy"]
+Check = Callable[[str], None]
 
 def _check_timeout(timeout: float | None) -> float | None:
     if timeout is not None and timeout <= 0:
@@ -85,14 +88,14 @@ class AsyncFuseClient:
         return list(self.providers) #hedge_after will pop the providers from the list hence return a copy
 
 
-    async def _race_providers(self, prompt: str, errors: dict[str, BaseException]) -> Response:
+    async def _race_providers(self, prompt: str, errors: dict[str, BaseException], check: Check | None = None) -> Response:
         """Hedging: if nobody has answered after `hedge_after` seconds, start the next provider too."""
         waiting = self._route()
         running : set[asyncio.Task[Response | None]] = set()
 
         def start_next() -> None: #if response not in hedge_after send request to next provider 
             provider = waiting.pop(0) 
-            running.add(asyncio.create_task(self._ask(provider, prompt, errors)))
+            running.add(asyncio.create_task(self._ask(provider, prompt, errors, check)))
 
         start_next()
 
@@ -127,17 +130,17 @@ class AsyncFuseClient:
             await asyncio.gather(*running, return_exceptions=True)
 
 
-    async def _try_providers(self, prompt: str, errors: dict[str, BaseException]) -> Response:
+    async def _try_providers(self, prompt: str, errors: dict[str, BaseException], check: Check | None = None) -> Response:
         """No hedging: try providers one after another until one answers."""
         for provider in self._route():
-            response = await self._ask(provider, prompt, errors)
+            response = await self._ask(provider, prompt, errors, check)
             if response is not None:
                 return response
 
         raise AllProvidersFailedError(errors)
     
 
-    async def _ask(self, provider: AsyncProvider, prompt: str, errors: dict[str, BaseException]) -> Response | None:
+    async def _ask(self, provider: AsyncProvider, prompt: str, errors: dict[str, BaseException], check: Check | None = None) -> Response | None:
         """Try ONE provider, with retries. Returns None if it failed (the reason goes in `errors`)."""
         breaker = self._breakers[provider.name]
 
@@ -149,7 +152,7 @@ class AsyncFuseClient:
 
         try:
             text = await async_retry_call(
-                partial(self._call_with_token, provider, prompt),
+                partial(self._attempt, provider, prompt, check),
                 self.retry,
                 sleep=self._sleep,
             )
@@ -168,6 +171,20 @@ class AsyncFuseClient:
 
         breaker.record_success()
         return Response(text=text, provider=provider.name)
+
+
+    async def _attempt(self, provider: AsyncProvider, prompt: str, check: Check | None = None) -> str:
+        """One attempt: call the provider, then (for complete_json) check the reply's shape."""
+
+        text = await self._call_with_token(provider, prompt)
+
+        if check is not None:
+            try:
+                check(text)
+            except ValueError as error:
+                raise InvalidResponseError(f"Invalid reply from {provider.name!r}: {error}", provider=provider.name) from error
+        
+        return text
 
 
     async def _call_with_token(self, provider: AsyncProvider, prompt: str) -> str:
@@ -190,7 +207,7 @@ class AsyncFuseClient:
         return await provider.complete(prompt)
 
 
-    async def complete(self, prompt:str, *, timeout:float | None = None) -> Response:
+    async def complete(self, prompt:str, *, timeout:float | None = None, check: Check | None = None) -> Response:
         """Ask providers in order. `timeout` caps the WHOLE call: every wait, retry and provider."""
         budget =  _check_timeout(timeout) if timeout is not None else self.timeout
         errors: dict[str, BaseException] = {}
@@ -198,11 +215,34 @@ class AsyncFuseClient:
         run = self._race_providers if self.hedge_after is not None else self._try_providers
 
         if budget is None: #no deadline: same as v0.1
-            return await run(prompt, errors) 
+            return await run(prompt, errors, check) 
 
         try:
-            return await asyncio.wait_for(run(prompt, errors), budget)
+            return await asyncio.wait_for(run(prompt, errors, check), budget)
 
         except asyncio.TimeoutError:
             raise DeadlineExceededError(budget, errors) from None
+
+
+    async def complete_json(
+        self,
+        prompt: str,
+        *,
+        validate: Callable[[Any], None] | None = None, 
+        timeout: float | None = None
+        ) -> Any:        
+        
+        """Like complete(), but returns the reply's JSON object.
+
+        A reply with no valid JSON, or one that `validate` rejects by raising ValueError,
+        counts as a failed attempt: it is retried, then the next provider is tried.
+        """
+
+        def check(text: str) -> None:
+            data = extract_json(text)
+            if validate is not None:
+                validate(data)
+
+        response = await self.complete(prompt, timeout=timeout, check=check)
+        return extract_json(response.text)
     
