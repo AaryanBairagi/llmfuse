@@ -4,7 +4,7 @@
 
 **Production-grade reliability for LLM calls.**
 <br/>
-Retries with backoff · Circuit breakers · Rate limiting · Multi-provider failover · Async with hedged requests.
+Retries with backoff · Circuit breakers · Rate limiting · Multi-provider failover · Async with hedged requests · Validated JSON output.
 
 [![CI](https://github.com/AaryanBairagi/llmfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/AaryanBairagi/llmfuse/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/llmfuse?color=2A6DB2)](https://pypi.org/project/llmfuse/)
@@ -45,9 +45,10 @@ response = await client.complete("Explain RAG in one sentence.")  # inside an as
 ```
 
 > [!NOTE]
-> **llmfuse is in alpha (`0.2.0`).** The core is complete, fully tested and verified live against Groq,
+> **llmfuse is in alpha (`0.3.0`).** The core is complete, fully tested and verified live against Groq,
 > Gemini, OpenAI and Anthropic, but the public API may still change before `1.0`.
-> `0.2.0` adds the async client, deadlines, least-busy routing and hedged requests. See the [changelog](CHANGELOG.md).
+> `0.3.0` adds `complete_json`: JSON replies that are checked, retried and failed over like any other error.
+> See the [changelog](CHANGELOG.md).
 
 ---
 
@@ -72,6 +73,7 @@ response = await client.complete("Explain RAG in one sentence.")  # inside an as
   - [Spread load across providers](#11-spread-load-across-providers)
   - [Set a deadline](#12-set-a-deadline)
   - [Hedge slow requests](#13-hedge-slow-requests)
+  - [Get JSON back (structured output)](#14-get-json-back-structured-output)
 - [Benchmarks](#benchmarks)
 - [Supported Providers](#supported-providers)
 - [API Reference](#api-reference)
@@ -99,6 +101,7 @@ timeouts and full outages. Handling all of that correctly takes more than a `try
 | Every request waits through retries against a provider that is clearly dead | A circuit breaker skips the dead provider instantly, then re-tests it later |
 | One slow response holds up everything behind it | `AsyncFuseClient` runs requests concurrently, and hedged requests route around a stuck provider |
 | A request can hang for minutes across retries and providers | One `timeout=` caps the whole call |
+| The model returns broken or wrong-shaped JSON and your code crashes | `complete_json` retries the bad reply and fails over to another provider |
 | You discover rate limits by getting HTTP 429s | A token bucket paces requests *before* the provider rejects them |
 | A bad API key gets retried, wasting time and money | Permanent errors fail over immediately, with no retries |
 | Retry and failover logic is copy-pasted into every service | One small, typed, dependency-free library |
@@ -120,6 +123,7 @@ timeouts and full outages. Handling all of that correctly takes more than a `try
 | **Deadlines** | One `timeout=` budget covers every retry, wait and provider. |
 | **Hedged requests** | If a provider is slow, a backup request goes to the next one. The first answer wins; the rest are cancelled. |
 | **Least-busy routing** | Overlapping requests go to the provider with the fewest calls in flight. |
+| **Validated JSON output** | `complete_json` returns the reply's JSON as a dict. Broken or invalid replies are retried and fail over. |
 | **Testing utilities included** | Fake providers, clocks and transports let you test your app offline, instantly and deterministically. |
 | **Fully typed** | Ships `py.typed`; checked with mypy. |
 
@@ -626,6 +630,33 @@ Set `hedge_after` near your normal p95 latency. Lower values cut slow requests f
 duplicate calls, and each one costs an API call and a rate-limit token. Combine it with `timeout=` to
 cap the total.
 
+### 14. Get JSON back (structured output)
+
+```python
+def has_capitals(data) -> None:
+    if "capitals" not in data:
+        raise ValueError("missing 'capitals'")
+
+data = await client.complete_json(
+    'Reply with ONLY JSON like {"capitals": ["..."]}: the capitals of France and Japan.',
+    validate=has_capitals,   # optional: raise ValueError to reject an answer
+)
+print(data["capitals"])      # ['Paris', 'Tokyo']
+```
+
+`complete_json` finds the JSON object in the reply, ignoring `<think>` blocks and any text around it,
+and returns it as a Python dict. A reply with no valid JSON, or one your `validate` function rejects
+by raising `ValueError`, counts as a **failed attempt**: it is retried, then the next provider is tried,
+with hedging and the deadline still applying. A provider that keeps sending bad replies also counts
+against its circuit breaker.
+
+`extract_json(text)` and `strip_thinking(text)` are also available on their own, for example to clean
+`<think>` blocks out of a normal `complete()` answer.
+
+> [!NOTE]
+> `validate` must raise `ValueError` to reject a reply. Any other exception is treated as a bug and stops the call.
+> Ask the model for a JSON **object** (`{...}`); a bare list (`[...]`) is not found.
+
 ---
 
 ## Benchmarks
@@ -740,10 +771,13 @@ The shared parameters work exactly as in `FuseClient`. The new ones:
 |---|---|---|
 | `await complete(prompt: str, *, timeout: float \| None = None)` | `Response` | Like `FuseClient.complete`. `timeout` overrides the client's default for this call. Raises `DeadlineExceededError` when the budget runs out. |
 | `circuit_state(provider_name: str)` | `CircuitState` | Current breaker state for a provider. |
+| `await complete_json(prompt: str, *, validate=None, timeout=None)` | `Any` | Like `complete`, but returns the reply's JSON object. Invalid replies raise `InvalidResponseError` inside the call, so they are retried and fail over. |
 | `in_flight(provider_name: str)` | `int` | Requests this client is running on that provider right now. |
 
 **Related:** `as_async(provider)` wraps a sync provider in an `AsyncAdapter`. `AsyncProvider` is the protocol
 for native async providers. `async_retry_call(fn, ...)` is the async twin of `retry_call`.
+`extract_json(text)` returns the JSON object in a reply (raises `ValueError` if there is none), and
+`strip_thinking(text)` removes `<think>...</think>` blocks.
 
 ### `Response`
 
@@ -859,7 +893,8 @@ Uses Anthropic's native Messages API. Text blocks in the response are joined; ot
 ```text
 LLMFuseError                     base class for everything llmfuse raises
 ├── ProviderError                a provider call failed     .provider  .status_code  .retryable
-│   └── RateLimitError           HTTP 429                   .retry_after
+│   ├── RateLimitError           HTTP 429                   .retry_after
+│   └── InvalidResponseError     reply had the wrong shape (complete_json)   retried
 ├── RetryExhaustedError          all attempts failed        .attempts  .last_error
 ├── CircuitOpenError             provider skipped: circuit is open
 ├── ThrottledError               provider skipped: no rate-limit capacity within max_wait   .wait
@@ -877,6 +912,7 @@ flowchart LR
     Q -->|"5xx, 408, timeout, connection error"| RT["ProviderError retryable<br/>retry with backoff"]
     Q -->|"400, 401, 403, 404"| NR["ProviderError not retryable<br/>fail over now"]
     Q -->|"200 + unexpected body"| NR
+    Q -->|"200, but complete_json's check fails"| IR["InvalidResponseError<br/>retry, then fail over"]
 ```
 
 | Response | Raised as | Retried? |
@@ -885,6 +921,7 @@ flowchart LR
 | `5xx`, `408`, timeouts, connection failures | `ProviderError(retryable=True)` | ✓ With backoff |
 | `400`, `401`, `403`, `404` and other `4xx` | `ProviderError(retryable=False)` | ✗ Fails over immediately |
 | `200` with malformed or empty content | `ProviderError(retryable=False)` | ✗ Fails over immediately |
+| `200`, but the reply fails `complete_json`'s JSON check | `InvalidResponseError` | ✓ With backoff, then fails over |
 
 ---
 
@@ -1010,6 +1047,7 @@ version, a minimal code sample and the full error. **Remove API keys from anythi
 | **Never hide bugs** | Only llmfuse's own error types trigger retries or failover. Everything else propagates. |
 | **Pacing is not failure** | Local throttling never counts against a provider's circuit breaker. |
 | **Slow is not broken** | A call cancelled by a deadline or a winning hedge never counts against a circuit breaker. |
+| **Bad output is a failure** | A reply in the wrong shape is retried and failed over like a 503, not passed on to crash your code. |
 | **One code path** | The async client reuses the sync providers through an adapter, so every provider is written and tested once. |
 | **Count what providers count** | Every attempt, including retries, consumes rate-limit capacity. |
 | **Correct time** | Durations use `time.monotonic()`, which never jumps when the system clock changes. |
@@ -1027,6 +1065,7 @@ In the spirit of honest engineering, here is what llmfuse does **not** do yet:
 | Prompt format | Single-turn text prompts only. No system prompts, multi-turn history, streaming, tool calls or images yet. |
 | Timeouts | In `FuseClient`, `timeout` applies per attempt, so a provider that keeps timing out can take `max_attempts × timeout` before failover. `AsyncFuseClient` adds an overall `timeout=` budget. |
 | Cancellation | Python can't stop a thread from outside. A cancelled call (deadline or losing hedge) finishes in the background and still costs one API call. |
+| Structured output | `complete_json` is on `AsyncFuseClient` only, and looks for a JSON object (`{...}`), not a bare list. |
 | `Retry-After` | Numeric seconds are honoured; HTTP-date values fall back to normal backoff. |
 | Observability | No built-in logging or metrics hooks on `FuseClient` yet. |
 | State | Breaker and rate-limit state live in memory, per client instance. |
@@ -1049,6 +1088,7 @@ In the spirit of honest engineering, here is what llmfuse does **not** do yet:
 - [x] Least-busy routing
 - [x] Hedged requests
 - [x] Benchmarks with a simulated slow tail
+- [x] Validated JSON replies (`complete_json`, `0.3.0`)
 - [ ] Native async HTTP providers (no worker threads)
 - [ ] System prompts and multi-turn conversations
 - [ ] Logging and metrics hooks

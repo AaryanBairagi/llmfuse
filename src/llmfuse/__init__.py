@@ -8,6 +8,7 @@ from llmfuse.errors import (
     AllProvidersFailedError,
     CircuitOpenError,
     DeadlineExceededError,
+    InvalidResponseError,
     LLMFuseError,
     ProviderError,
     RateLimitError,
@@ -15,6 +16,7 @@ from llmfuse.errors import (
     ThrottledError,
 )
 from llmfuse.limiter import TokenBucket
+from llmfuse.parsing import extract_json, strip_thinking
 from llmfuse.provider import AsyncProvider, Provider, Response
 from llmfuse.retry import RetryPolicy, async_retry_call, is_retryable, retry_call
 from llmfuse.transport import Transport, error_from_response, urllib_transport
@@ -29,6 +31,7 @@ __all__ = [
     "CircuitState",
     "DeadlineExceededError",
     "FuseClient",
+    "InvalidResponseError",
     "LLMFuseError",
     "Provider",
     "ProviderError",
@@ -42,8 +45,10 @@ __all__ = [
     "as_async",
     "async_retry_call",
     "error_from_response",
+    "extract_json",
     "is_retryable",
     "retry_call",
+    "strip_thinking",
     "urllib_transport",
 ]
 

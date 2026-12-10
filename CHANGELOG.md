@@ -4,6 +4,17 @@ All notable changes to llmfuse are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- `AsyncFuseClient.complete_json(prompt, validate=..., timeout=...)`: returns the reply's JSON object.
+  A reply with no valid JSON, or one that `validate` rejects, counts as a failed attempt, so it is
+  retried and fails over to the next provider.
+- `InvalidResponseError`, raised (and retried) when a reply has the wrong shape.
+- `extract_json(text)` and `strip_thinking(text)` helpers.
+- Example: `check_complete_json.py`.
+
 ## [0.2.0] - 2026-11-02
 
 ### Added
@@ -37,5 +48,6 @@ All notable changes to llmfuse are listed here. The format follows
 - Providers: Groq, Gemini, OpenAI, Anthropic and any OpenAI-compatible API.
 - `llmfuse.testing`: fake providers, clocks and transports for offline tests.
 
+[0.3.0]: https://github.com/AaryanBairagi/llmfuse/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/AaryanBairagi/llmfuse/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/AaryanBairagi/llmfuse/releases/tag/v0.1.0
